@@ -19,6 +19,16 @@ Follows the established helper-service pattern (`mcpo-internet-fetch`,
 Every exec call is logged (UTC timestamp, command, exit code) to stdout → `docker logs mcpo-cerebrum`.
 Output is truncated at 20 000 chars so one tool call cannot blow up the model context.
 
+## Benchmarks
+
+This repo doubles as the home for llama.cpp tuning results on the node:
+
+- [`bench/run_bench.sh`](bench/run_bench.sh) — portable benchmark runner (validated defaults for MoE models).
+- [`bench/RESULTS.md`](bench/RESULTS.md) — measured pp/tg numbers per quant/config plus lessons learned
+  (MoE offload via `--n-cpu-moe`, K-quants vs IQ-quants on RDNA2 iGPUs).
+
+Contributions welcome: post your own machine/quant/config rows with `-r` values noted.
+
 ## Environment
 
 | Var | Default | Meaning |
@@ -36,7 +46,8 @@ Output is truncated at 20 000 chars so one tool call cannot blow up the model co
    `mcp-brain ALL=(root) NOPASSWD: /path/to/llama-bench, /path/to/llama-cli`.
    apt/cmake deliberately excluded — those stay on a manual path.
 3. Read access to the model files for benchmarks, e.g.
-   `setfacl -R -m u:mcp-brain:rX /home/stefan-zsfikovits-su/models`.
+   `setfacl -R -m u:mcp-brain:rX /home/<user>/models`. Note the parent home directory also needs
+   traversal permission for the ACL to take effect: `setfacl -m u:mcp-brain:x /home/<user>`.
 4. cerebrum-side exec logging: sudo already logs to the journal/auth.log; the service
    additionally logs every call on the connector side.
 
