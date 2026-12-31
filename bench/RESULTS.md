@@ -4,13 +4,14 @@ Host: Mini-PC (8C/16T Zen3+ APU, 32 GB LPDDR5 shared UMA, NVMe). Measured with `
 `-p 128 -n 128 -b 128 -ub 64 --load-mode mmap`, single probes `-r 1`.
 Comparisons only between runs made with the same binary and equal `-r`. Reproduce with `./run_bench.sh`.
 
-## Current ranking — new master build (`6ea86e8`), CPU-only backend, one binary for all three models
+## Current ranking — new master build (`6ea86e8`), CPU-only backend, one binary for all models
 
 | Model / Quant | File size | pp128 | tg128 | Note |
 |---|---:|---:|---:|---|
 | **gpt-oss-20B UD-Q4_K_XL** | 11.0 GiB | **66.40** | **15.72** | decode champion; prefill ~3× faster than on the old build |
 | gemma-4-26B-A4B UD-Q4_K_XL | 15.8 GiB | 66.79 | 10.52 | works end-to-end on this binary (see Vulkan note below) |
 | qwen4-35B-A3B UD-Q4_K_S | 31.8 GiB | 21.15 | 9.60 | prompt eval slower than on the old build, decode similar |
+| Arete-27B Q4_K_S (dense, NousResearch/Qwen3.8-27B SFT) | 15.0 GiB | 14.70 | **2.30** | rejected for speed: dense model re-reads ~15 GiB weights per token; verdict = offline/batch use only, deleted from disk again |
 
 ### Important: the Vulkan backend bug (why two builds exist here)
 
@@ -47,5 +48,8 @@ binaries as one comparison table.
    the GPU path (GTT copies dominate).
 3. **CPU-only wins on small-UMA boxes** — and newer master builds tripled prompt throughput for
    gpt-oss-class models on pure CPU kernels (31→66 t/s across builds).
-4. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only
+4. **Dense ≠ MoE on bandwidth-bound hardware:** a dense 27B decodes ~7× slower than an A3B-class
+   MoE at the same footprint class (2.3 vs ~10–16 t/s). For interactive use on this node, prefer
+   active-parameter-cheap MoE designs.
+5. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only
    in its trailing `[ Prompt: … | Generation: … ]` line.
