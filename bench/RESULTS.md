@@ -136,9 +136,7 @@ MoE explanation, P3 structured CSV solution). The compat tokenizer was apparentl
 against the broken (PLE-less) shifter. llama.cpp REMAINS the production expert today because it is
 battle-tested here (vision proven end-to-end, PLE included in its own GGUF split, zero extra moving
 parts), but shifter-with-PLE is now a legitimate expert candidate: faster decode (14–19 vs 11 t/s)
-and much faster prefill in `auto` mode. Pending before any switch: broader quality probes (tool-calls,
-longer sessions), shifter-vision test (ViT on 680M per PR #29), stability over days, and a judgment
-call on the IQ4_NL engram quant (lowest offered variant that fits; Q8_0 does not fit current disk).
+and much faster prefill in `auto` mode. Pending before any switch: broader quality probes (tool-calls, longer sessions) and stability over days. ~~shifter-vision test~~ DONE 01.01. ~16:05 UTC (see next section). IQ4_NL engram fits; with the 01.01. cleanup (22 GB free) even Q8_0 (20.3 GiB) would fit now — judgment call still open.
 
 Config lessons for 680M owners (from this session):
 
@@ -150,8 +148,30 @@ Config lessons for 680M owners (from this session):
 6. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
 7. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
 
-Upstream feedback prepared (pending owner go): shifter-780m issue documenting the EXL3 engram-detection
-gap with the working fix recipe.
+Upstream feedback: posted on busterwood/shifter-780m#109 (01.01., full setup + post-fix numbers + fix recipe). The suggested actionable startup warning is implemented on our own fork szsifko/shifter-780m branch fix/engram-warning (commit 5409ae0, compiles clean); no upstream PR for now — local-fork-only decision.
+
+## shifter-780m VISION test — PASS (2027-01-01 ~16:05 UTC)
+
+Second attempt succeeded where the first one hung (>8 min loading the ViT arena). Preconditions:
+disk cleanup (deleted the unusable `ngram_embedding.safetensors`, 19.4 GiB; free space 2.3 → 22 GB)
+and pausing the voice instance (:8051) to relieve RAM pressure.
+
+- Server: `serve.py` + `--mmproj mmproj-qwen4-F16.gguf`, `--capacity 8192`, `--spec-k 0`,
+  `ENGINE_NO_WMMA=1`, `ENGINE_DENSE_SQ=4`, `PYTHONPATH=/home/mcp-brain/pylibs` (deps from an
+  extracted-wheel prefix; serve.py needs no fastapi/uvicorn — stdlib HTTP server).
+- Load: **64.8 s total** — `ple: loaded SSD engram … rows=160003584` ✓ and
+  `vision: loaded mmproj-qwen4-F16.gguf (27L hidden=1152 …, 888.9 MB VRAM)` ✓ — **no ViT hang**.
+  Root cause of the old hang: RAM pressure from three concurrent instances. Shifter resident is
+  16.5 GiB; gemma (~5 GiB) + expert (~6.5 GiB) + shifter do NOT fit the 26 GiB usable UMA budget.
+  Rule for this box: one heavy instance at a time, or pause a neighbour for the test window.
+- Test: `testdata/dogs.jpg` + "Wie viele Hunde sind auf diesem Bild?" → **"9"** in 14.2 s —
+  identical to the proven llama.cpp :8050 result. Timings: prefill 136.75 tok/s (819 tok incl.
+  image), decode 15.52 tok/s at `--spec-k 0` (chat traffic with `--spec-k 3` measures 14–19 tok/s).
+- After the test: test server stopped, :8051/:8050 verified healthy again, results appended to
+  `/home/mcp-brain/perf_log_qwen.md`.
+
+Remaining validation before any production switch (llama.cpp → shifter on :8050): tool-call probes,
+long sessions, multi-day stability. Then it is an ExecStart swap in the unit file.
 
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
