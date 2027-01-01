@@ -77,68 +77,81 @@ Gemma-4 crashes every compute round **whenever the Vulkan backend is compiled in
 Fixed by building master with `GGML_VULKAN=OFF` (`build-novk`). Rule: **for CPU-only service builds,
 compile without Vulkan.** Do not mix numbers across builds when comparing.
 
-## shifter-780m EXL3 on the SAME 680M (2027-01-01) — prefill monster; decode gap mostly a POWER-BUDGET illusion
+## shifter-780m EXL3 on the SAME 680M (2027-01-01) — prefill monster; decode strong once PLE is actually loaded
 
 Engine: `busterwood/shifter-780m` master (`bb0a4c4`), model `turboderp/Qwen4-35B-A3B-exl3` branch
 **`3.17bpw_h4_ng8`** (weights per-branch; download via `resolve/<branch>/<file>`).
 Flags: `ENGINE_NO_WMMA=1` (RDNA2 path), `ENGINE_DENSE_SQ=4`, `--spec-k 3`.
-Tokenizer: serve.py requires `tokenizer.json` — taken from `Qwen/Qwen4-35B-A3B` `tokenizer-compat/`.
+Tokenizer: serve.py requires `tokenizer.json` — taken from `Qwen/Qwen4-35B-A3B` `tokenizer-compat/`
+(turned out to be adequate; see the PLE discovery below).
 
-| Metric | shifter (GPU `auto`) | shifter (GPU forced `high`, clean boot) | llama.cpp Q3_K_XL (CPU) | PR #29 reference |
-|---|---:|---:|---:|---:|
-| Prefill (10K prompt) | ~310 tok/s | **~445 tok/s** | ~48–68 tok/s | 522 tok/s @3.5K |
-| Decode raw (`--spec-k 0`) | 4.8 tok/s | 5.1 tok/s | 10.4 tok/s | 14.6 tok/s |
-| Decode + MTP K=3 + `DENSE_SQ=4` | 5.1 tok/s | **17.7–17.9 tok/s** (twice reproduced after reboot) | 11.0 tok/s | 31.0 (K=3) / 34.0 (K=4) |
+| Metric | shifter (GPU `auto`, w/o PLE) | shifter (GPU `high`, w/o PLE) | **shifter (GPU `auto`, WITH PLE)** | llama.cpp Q3_K_XL (CPU) | PR #29 reference |
+|---|---:|---:|---:|---:|---:|
+| Prefill (10K prompt) | ~310 tok/s | ~445 tok/s | **~350 tok/s** | ~48–68 tok/s | 522 tok/s @3.5K |
+| Decode (engine CLI, synthetic ids) | 4.8 tok/s | 5.1–17.9 tok/s | *not representative* † | 10.4 tok/s | 14.6 tok/s |
+| **Decode (real chat requests)** | – | – | **14.1–19.3 tok/s** | 11.0 tok/s | 31–34 tok/s (MTP) |
 
-An intermediate 8.7 tok/s measurement was **contaminated** (a stale test server still held GPU memory);
-the clean post-reboot numbers are 17.7/17.9.
+† Early "slow decode" readings came from engine-CLI runs over degenerate synthetic-id continuations
+(pathological expert routing) — they do NOT represent real chat generation. Once the model produces
+coherent text (see below), real chat decode measures 14–19 tok/s **without any GPU clock forcing**.
 
 **The power-budget conflict (key finding, 01.01. ~14:05 UTC):** forcing GPU DPM to `high` (2200 MHz)
-lifts shifter decode 5.1→17.9 tok/s and prefill 310→445 — **but on this 65 W APU the forced-idle GPU
-steals the CPU power budget**: CPU drops to ~1.09 GHz under load and the llama.cpp CPU benchmarks
-collapse from 66/10.8 to 5.5–7.5 tok/s. With GPU back on `auto` + CPU governor `performance`,
-llama.cpp recovers and even improves slightly (**68.29 pp / 11.02 tg**, new CPU best; the transient
-62.48 reading was variance). **The two engines are mutually exclusive through the power budget** —
-GPU `high` for shifter sessions, GPU `auto` for the llama.cpp expert; switching is a two-second sysfs
-write, not a reboot.
+lifted the no-PLE shifter decode 5.1→17.9 tok/s and prefill 310→445 — **but on this 65 W APU the
+forced-idle GPU steals the CPU power budget**: CPU drops to ~1.09 GHz under load and the llama.cpp
+CPU benchmarks collapse from 66/10.8 to 5.5–7.5 tok/s. With GPU back on `auto` + CPU governor
+`performance`, llama.cpp recovers (**68.29 pp / 11.02 tg**, new CPU best). The two engines compete
+for the same power envelope when clocks are forced; **in `auto` mode (the permanent setting) there is
+no conflict** — shifter-with-PLE simply runs faster than llama.cpp CPU on this box.
 
-### Quality duel vs. llama.cpp Q3_K_XL (01.01. ~14:15–14:45 UTC; thinking disabled, temp 0.2, identical prompts)
+### The missing-PLE discovery & fix (01.01. ~15:00 UTC) — CORRECTS the earlier tokenizer suspicion
 
-Same three prompts served on :8050 (llama.cpp Q3_K_XL GGUF incl. PLE engram shard) and :8060
-(shifter EXL3 3.17bpw, **no engram** — none available to it):
+First quality duel showed shifter producing fluent prose but degenerate garbage on code prompts
+(P1 merge_intervals, P3 CSV), reproducible across `--spec-k 3/0` and with/without `ENGINE_DENSE_SQ=4`.
+Initial suspicion fell on the compat tokenizer substitution — **wrong**. The real root cause:
 
-| Prompt | llama.cpp Q3_K_XL | shifter EXL3 (compat tokenizer) |
-|---|---|---|
-| P1 merge_intervals (code + German comments) | ✓ correct algorithm, fluent explanation | ✗ degenerate garble |
-| P2 MoE explanation (prose, 2 sentences) | ✓ fluent | ✓ good |
-| P3 CSV group-by aggregation task | ✓ structured, correct (DictReader approach) | ✗ complete gibberish |
+- `find_engram_file()` (src/qwen4.cpp) only auto-detects **unsloth-named GGUF engrams**
+  (`Qwen4-35B-A3B-engram-{Q8_0,Q5_1,IQ4_NL,BF16}.gguf_file` or short forms), searched in the model
+  dir / `../qwen4/` / parent.
+- The turboderp EXL3 branch instead ships `ngram_embedding.safetensors` (19.37 GiB) — which
+  `exl3_loader.cpp` explicitly SKIPS during shard loading, and no converter exists for it.
+- Result: the engine logged `ple: warning: no engram file found; PLE injection disabled` and ran
+  **without its 160M-row n-gram embedding table** — a core quality component per the model card.
+  Prose survived; structured/code output collapsed. Silent failure, loud consequences.
 
-Isolation runs on the shifter side (P1): `--spec-k 0` (MTP off) → still garbage; without
-`ENGINE_DENSE_SQ=4` → still garbage; each run degenerates into a *different* kind of garbage while
-prose stays intact. Root cause therefore points at the **tokenizer/chat-template layer**, not the
-engine math: the turboderp EXL3 branch ships **no HF-style `tokenizer.json`** (its native protocol is
-tiktoken-based `encoding_qwen4.py`, whose own README warns rendered-string token IDs differ), and
-shifter's `sqref` only reads tokenizers embedded in SHI4-format GGUFs (`resources.text.tokenizer.json`).
-We substituted `Qwen/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json` — documented as approximate;
-it survives prose but breaks structured/code output. Finding queued for upstream (issue #109 thread).
+**Fix applied:** downloaded `unsloth/Qwen4-35B-A3B-GGUF` → `engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`
+(10.73 GiB, smallest variant that fits the disk) into the model directory under the exact expected
+name → restart → log shows `ple: loaded SSD engram … rows=160003584` → **all three duel prompts
+produce coherent, correct answers** (P1 proper merge_intervals with clean German comments, P2 fluent
+MoE explanation, P3 structured CSV solution). The compat tokenizer was apparently fine all along.
 
-**Duel verdict: llama.cpp Q3_K_XL wins decisively** and remains the production expert. shifter stays
-a *prefill specialist* (445 tok/s with GPU `high`) and becomes an expert candidate only once a proper
-EXL3 serving/tokenizer path exists.
+### Quality duel vs. llama.cpp Q3_K_XL (revised, 01.01. ~15:00 UTC; thinking disabled, temp 0.2)
 
-**Status:** llama.cpp Q3_K_XL stays the production expert (decode 11.0, PLE engram quality, proven
-vision, duel-won). Residual decode gap vs the PR #29 reference (17.9 vs 31) referred
-upstream: busterwood/shifter-780m#109 (suspect: Mesa 26.2.4 vs 26.0.8). shifter-vision test pending.
+| Prompt | llama.cpp Q3_K_XL | shifter EXL3 (no PLE) | shifter EXL3 (**with PLE**) |
+|---|---|---|---|
+| P1 merge_intervals (code + German comments) | ✓ correct | ✗ garbled | ✓ **correct & fluent** |
+| P2 MoE explanation (prose) | ✓ fluent | ✓ good | ✓ fluent |
+| P3 CSV group-by aggregation | ✓ structured, correct | ✗ gibberish | ✓ **structured, correct** |
+
+**Revised verdict:** quality parity on these probes — the earlier "decisive llama.cpp win" stood only
+against the broken (PLE-less) shifter. llama.cpp REMAINS the production expert today because it is
+battle-tested here (vision proven end-to-end, PLE included in its own GGUF split, zero extra moving
+parts), but shifter-with-PLE is now a legitimate expert candidate: faster decode (14–19 vs 11 t/s)
+and much faster prefill in `auto` mode. Pending before any switch: broader quality probes (tool-calls,
+longer sessions), shifter-vision test (ViT on 680M per PR #29), stability over days, and a judgment
+call on the IQ4_NL engram quant (lowest offered variant that fits; Q8_0 does not fit current disk).
 
 Config lessons for 680M owners (from this session):
 
 1. **EXL3 3.17bpw fits the budget where SHI4 does not** (13.7 GiB arenas vs 19.56 GiB → crash on 32 GB UMA boxes).
-2. Best shifter decode setup: `ENGINE_NO_WMMA=1` + `ENGINE_DENSE_SQ=4` + `--spec-k 3` + **GPU DPM `high`** — but only while the CPU-side LLM services are idle (power budget!).
-3. Engram/PLE quality needs the unsloth **GGUF** engram (Q8_0 21.76 GB; IQ4_NL 11.5 GB); the branch's `ngram_embedding.safetensors` is rejected as `--engram`.
-4. Engine CLI (`--ids … --gen N`) gives identical numbers to serve.py — prefer it for benchmarking.
-5. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
-6. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
-7. **Serving-path quality matters as much as engine speed:** a wrong/incompatible tokenizer silently degrades structured output (code) while prose looks fine — always run a code-quality probe, not just a chat smoke test.
+2. **Verify optional quality components actually loaded** — grep startup logs for `ple:` warnings. A silently skipped n-gram table degrades structured output while prose looks fine; a plain chat smoke test will NOT catch it. Always include a code-quality probe.
+3. Engram source: the EXL3 branch's bundled `ngram_embedding.safetensors` is unusable by the engine as-shipped; use unsloth's GGUF engram with the exact expected filename (IQ4_NL 10.7 GiB fits tight disks; Q8_0 20.3 GiB needs room).
+4. Best shifter decode setup: `ENGINE_NO_WMMA=1` + `ENGINE_DENSE_SQ=4` + `--spec-k 3`; GPU DPM `high` adds more but starves CPU services on shared-power APUs (use only while llama.cpp services are idle).
+5. Engine-CLI benchmarks on synthetic/degenerate continuations are NOT representative of chat throughput — measure through the serving path with realistic prompts.
+6. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
+7. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
+
+Upstream feedback prepared (pending owner go): shifter-780m issue documenting the EXL3 engram-detection
+gap with the working fix recipe.
 
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
@@ -163,3 +176,4 @@ for stale processes holding GPU memory between runs.
 8. **Vulkan builds don't fit big MoE models next to anything else:** resident anonymous allocations (~25 GiB for Q3_K_XL) OOM-kill the loader on a 32 GB UMA box.
 9. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only in its trailing line; llama-server has no `--keepalive` flag in current master.
 10. **Power management is a first-order factor on shared-power APUs:** GPU DPM `auto` + `powersave`/`performance` governor for CPU services; force GPU `high` only for GPU-bound engines, and expect the CPU side to throttle meanwhile.
+11. **Silent optional-component failures are the nastiest kind:** a filename-mismatch on the n-gram engram cost hours of misdirection (tokenizer suspicion) before the startup-log warning was connected to the output quality. Read your engine's warnings.
