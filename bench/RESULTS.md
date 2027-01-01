@@ -216,6 +216,38 @@ recall ✓, instruction-following sloppy on one turn, 3/10 turns empty content
 pending with the fix). Vision ✓ (see section above). Remaining before prod
 switch: long-session re-test with fix, multi-day stability, then ExecStart swap.
 
+## PRODUCTION: shifter on :8050 (2027-01-01 ~18:00 UTC)
+
+`cerebrum-shifter.service` now serves the expert role on :8050 (EXL3 3.17bpw +
+IQ4_NL engram + mmproj-F16, capacity 8192, --spec-k 3, --no-thinking, GPU DPM
+auto). The llama.cpp Q3_K_XL unit stays installed-but-disabled for rollback.
+Final fix chain on `szsifko/cerebrum-shifter-680m` master: 5409ae0 -> 7173ec0 ->
+3f01223 -> 483973d -> ece95bf -> 6c49309 -> bfcfc2d -> 497b064.
+
+The vision+tool crash needed THREE layers of root cause (each found by
+reproducing the next observation):
+1. Checkpoint snapshots (~63 MiB state each) exceeded the ~0.3 GiB GPU
+   headroom on multi-turn/tool conversations (4 active + prompt_save = 315 MiB
+   vs 252 MiB proven fit) - the tools header triggers active_sys, so even
+   text-only tool conversations crashed pre-fix.
+2. A vision request leaves ViT working-memory residue: post-vision headroom
+   drops below 126 MiB -> only PROMPT_SAVE (63 MiB) reliably fits -> dynamic
+   `vision_used` flag drops checkpoint layers from the first image on.
+3. The vision encoding itself crashed after a text conversation because the
+   previous turn's PROMPT_SAVE snapshot (63 MiB, fixed slot) was still
+   resident during the ~250-317 MiB ViT encode -> reclaim now frees
+   active+pinned+PROMPT_SAVE before the first image feed.
+
+Final matrix green: text conversation, vision-after-text ("9", 6.1 s),
+tool round-trip after vision, text+tools multi-turn 6/6, checkpoint cache
+in growing conversations (snap@ hits, 34-41 tok re-prefill/turn).
+
+Trade-off (documented): after the first image in a worker generation, that
+generation runs PROMPT_SAVE-only until the next worker restart - short chats
+stay at 1-3 s full-prefill; very long sessions lose checkpoint reuse. Future
+options: capacity 16384 re-test, upstream clean snapshot failure instead of
+radv crash, per-request ViT-residue tracking.
+
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
 Old-build CPU-only rows: gpt-oss 20B UD-Q4_K_XL 31.53 pp / 16.02 tg; qwen4 Q4_K_S 29.21 / 9.45;
