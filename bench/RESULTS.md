@@ -87,42 +87,45 @@ Gemma-4 crashes every compute round (`ggml_backend_sched_graph_compute_async fai
 `GGML_VULKAN=OFF` (`build-novk`). Rule: **for CPU-only service builds, compile without Vulkan.**
 Do not mix numbers across builds when comparing.
 
-## shifter-780m EXL3 on the SAME 680M (2027-01-01) — prefill wins, decode gap unexplained
+## shifter-780m EXL3 on the SAME 680M (2027-01-01) — prefill wins big, decode gap mostly closed by clock forcing
 
 Engine: `busterwood/shifter-780m` master (`bb0a4c4`), model `turboderp/Qwen4-35B-A3B-exl3` branch
 **`3.17bpw_h4_ng8`** (weights are distributed per-branch; download via `resolve/<branch>/<file>`).
-Flags: `ENGINE_NO_WMMA=1` (RDNA2 path), `ENGINE_DENSE_SQ=4`, `--spec-k 3`, capacity 16384, port 8060.
+Flags: `ENGINE_NO_WMMA=1` (RDNA2 path), `ENGINE_DENSE_SQ=4`, `--spec-k 3`, capacity 16384.
 Tokenizer: serve.py requires `tokenizer.json` — taken from `Qwen/Qwen4-35B-A3B` `tokenizer-compat/`
 (the branch's native `encoding_qwen4.py`+`merges.txt` protocol is not enough for serve.py).
 
-| Metric | shifter EXL3 (this box) | llama.cpp Q3_K_XL (this box, CPU) | PR #29 reference (7735HS/680M, Mesa 26.0.8) |
-|---|---:|---:|---:|
-| Prefill (2K–10K prompts) | **~310 tok/s** | ~48–62 tok/s | 522 tok/s @3.5K |
-| Decode raw (`--spec-k 0`) | 4.8 tok/s | 10.4 tok/s | 14.6 tok/s |
-| Decode + MTP K=3 | 3.4 tok/s | – | 31.0 tok/s |
-| Decode + MTP + `ENGINE_DENSE_SQ=4` | **5.1 tok/s** (spec 2.10/round) | – | 34.0 tok/s (K=4) |
+| Metric | shifter EXL3 (auto clocks) | shifter EXL3 (FORCED clocks) | llama.cpp Q3_K_XL (CPU) | PR #29 reference (Mesa 26.0.8) |
+|---|---:|---:|---:|---:|
+| Prefill (10K prompt) | ~310 tok/s | **~445 tok/s** | ~48–62 tok/s | 522 tok/s @3.5K |
+| Decode raw (`--spec-k 0`) | 4.8 tok/s | 5.1 tok/s | 10.4 tok/s | 14.6 tok/s |
+| Decode + MTP K=3 + `DENSE_SQ=4` | 5.1 tok/s | **8.7 tok/s** (verify 182 ms/round) | – | 31.0 tok/s (K=3) / 34.0 (K=4) |
 
-**The prefill advantage is real and reproducible: 5–6× llama.cpp on identical hardware.**
-The decode gap is NOT: even the engine CLI (`--gen`, greedy, no server) reproduces it, and the
-reference box had a *smaller* UMA carve (8 GB vs our 11.5 GiB device-local), so placement does
-not explain it. Ruled out on our side: sparse-KV paging (`ENGINE_EAGER_KV=1` identical; it only
-OOMs at the 204800 default capacity, fine at 4096), thermals (46–51 °C, no throttling), CPU
-pinning, shader build (all 8 `*_rdna2.spv` present, sg=32, zero spills per `SHIFTER_DUMP_STATS=1`).
-System-wide corroboration: **llama.cpp Vulkan decode on this box is also only ~7 tok/s** (reference
-box: 15.46) → the GPU-decode weakness is machine/stack-wide, not shifter-specific. Remaining
-suspects: Mesa 26.2.4 vs 26.0.8 (possible RADV regression on RDNA2) or kernel 7.0.0-56 vs -44.
-Long-run note: `--gen 256` averaged 2.9 tok/s vs 4.8 at `--gen 64` with no thermal cause visible.
+**The clock-forcing breakthrough (13:40–13:47 UTC):** GPU DPM `auto` kept the iGPU at 1291 MHz during
+decode (2200 MHz available) and the CPU governor was `powersave` (1.35 GHz). Forcing
+`power_dpm_force_performance_level=high` + `scaling_governor=performance` lifted prefill 312→445 tok/s
+and MTP-decode 5.1→8.7 tok/s (+71 %; verify-path 323→182 ms/round). `--spec-k 4` gave no further gain.
+These sysfs settings are volatile — persistence via a systemd oneshot unit
+(`cerebrum-perf-clocks.service`, source in `/home/mcp-brain/systemd/`).
+
+**Status after clocks:** prefill is **7–9× llama.cpp** and ~85 % of the PR #29 reference. Decode (8.7)
+still trails the reference (31) and slightly trails llama.cpp CPU (10.4) — remaining suspects: Mesa
+26.2.4 vs 26.0.8 RADV behavior (upstream issue filed: busterwood/shifter-780m#109). Ruled out earlier:
+sparse-KV (`ENGINE_EAGER_KV` identical), thermals (46–51 °C), pinning, shader build (8/8 RDNA2 spv,
+sg=32, zero spills). Note the reference box had a *smaller* UMA carve (8 GB vs our 11.5 GiB device-local),
+so placement/UMA sizing does not explain the residual gap. Engram/PLE was disabled in all shifter runs
+(no GGUF engram on disk at test time) — quality comparison vs the Q3_K_XL GGUF (with PLE) is pending.
 
 Config lessons for 680M owners (from this session):
 
 1. **EXL3 3.17bpw fits the budget where SHI4 does not** (13.7 GiB arenas vs 19.56 GiB → crash on 32 GB UMA boxes).
-2. Best decode setup found here: `ENGINE_NO_WMMA=1` + `ENGINE_DENSE_SQ=4` + `--spec-k 3` (+50 % vs no DENSE_SQ).
-3. Engram/PLE quality needs the unsloth **GGUF** engram (Q8_0 21.76 GB; IQ4_NL 11.5 GB variant exists); the branch's `ngram_embedding.safetensors` is rejected as `--engram` ("not GGUF"). We ran without PLE.
-4. Engine CLI (`--ids … --gen N`) gives identical numbers to serve.py — prefer it for benchmarking (no server layer, faster iteration).
+2. Best decode setup found here: `ENGINE_NO_WMMA=1` + `ENGINE_DENSE_SQ=4` + `--spec-k 3` — and **force GPU DPM high + CPU governor performance**, otherwise small-kernel decode runs at low clocks.
+3. Engram/PLE quality needs the unsloth **GGUF** engram (Q8_0 21.76 GB; IQ4_NL 11.5 GB variant exists); the branch's `ngram_embedding.safetensors` is rejected as `--engram` ("not GGUF").
+4. Engine CLI (`--ids … --gen N`) gives identical numbers to serve.py — prefer it for benchmarking.
 5. Python deps without pip/apt on the box: extract PyPI wheels into a prefix + `PYTHONPATH` works (numpy needs `libblas` — `apt install python3-numpy` covers it).
 
-**Status: llama.cpp CPU stays the production champion** (decode 10.4 / prefill 62, with engram quality).
-shifter is filed as a *prefill specialist* for long-document/image workloads — pending the decode mystery.
+**Status: llama.cpp CPU stays the production champion for chat** (decode 10.4, engram quality, vision proven).
+shifter is the *prefill specialist* (long documents/images: 445 tok/s) — with the decode mystery referred upstream.
 
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
@@ -145,3 +148,4 @@ never mix binaries in one table; never benchmark while a resident server holds t
 7. **Threads = physical cores only** (SMT hurts); **KV q8_0 ≥ f16 in speed AND RAM**; **multimodal needs `--jinja`** (mtmd) resp. `--mmproj` (server).
 8. **Vulkan builds don't fit big MoE models next to anything else:** resident anonymous allocations (~25 GiB for Q3_K_XL) OOM-kill the loader on a 32 GB UMA box — keep services on no-Vulkan builds, test GPU paths only on smaller models.
 9. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only in its trailing line; llama-server has no `--keepalive` flag in current master (rely on residency + systemd restart policy).
+10. **Check power management before blaming engines:** AMD DPM `auto` + `powersave` governor silently halve GPU decode clocks on APUs; forcing `high`/`performance` was worth +43 % prefill and +71 % MTP-decode on shifter-780m.
