@@ -87,6 +87,43 @@ Gemma-4 crashes every compute round (`ggml_backend_sched_graph_compute_async fai
 `GGML_VULKAN=OFF` (`build-novk`). Rule: **for CPU-only service builds, compile without Vulkan.**
 Do not mix numbers across builds when comparing.
 
+## shifter-780m EXL3 on the SAME 680M (2027-01-01) — prefill wins, decode gap unexplained
+
+Engine: `busterwood/shifter-780m` master (`bb0a4c4`), model `turboderp/Qwen4-35B-A3B-exl3` branch
+**`3.17bpw_h4_ng8`** (weights are distributed per-branch; download via `resolve/<branch>/<file>`).
+Flags: `ENGINE_NO_WMMA=1` (RDNA2 path), `ENGINE_DENSE_SQ=4`, `--spec-k 3`, capacity 16384, port 8060.
+Tokenizer: serve.py requires `tokenizer.json` — taken from `Qwen/Qwen4-35B-A3B` `tokenizer-compat/`
+(the branch's native `encoding_qwen4.py`+`merges.txt` protocol is not enough for serve.py).
+
+| Metric | shifter EXL3 (this box) | llama.cpp Q3_K_XL (this box, CPU) | PR #29 reference (7735HS/680M, Mesa 26.0.8) |
+|---|---:|---:|---:|
+| Prefill (2K–10K prompts) | **~310 tok/s** | ~48–62 tok/s | 522 tok/s @3.5K |
+| Decode raw (`--spec-k 0`) | 4.8 tok/s | 10.4 tok/s | 14.6 tok/s |
+| Decode + MTP K=3 | 3.4 tok/s | – | 31.0 tok/s |
+| Decode + MTP + `ENGINE_DENSE_SQ=4` | **5.1 tok/s** (spec 2.10/round) | – | 34.0 tok/s (K=4) |
+
+**The prefill advantage is real and reproducible: 5–6× llama.cpp on identical hardware.**
+The decode gap is NOT: even the engine CLI (`--gen`, greedy, no server) reproduces it, and the
+reference box had a *smaller* UMA carve (8 GB vs our 11.5 GiB device-local), so placement does
+not explain it. Ruled out on our side: sparse-KV paging (`ENGINE_EAGER_KV=1` identical; it only
+OOMs at the 204800 default capacity, fine at 4096), thermals (46–51 °C, no throttling), CPU
+pinning, shader build (all 8 `*_rdna2.spv` present, sg=32, zero spills per `SHIFTER_DUMP_STATS=1`).
+System-wide corroboration: **llama.cpp Vulkan decode on this box is also only ~7 tok/s** (reference
+box: 15.46) → the GPU-decode weakness is machine/stack-wide, not shifter-specific. Remaining
+suspects: Mesa 26.2.4 vs 26.0.8 (possible RADV regression on RDNA2) or kernel 7.0.0-56 vs -44.
+Long-run note: `--gen 256` averaged 2.9 tok/s vs 4.8 at `--gen 64` with no thermal cause visible.
+
+Config lessons for 680M owners (from this session):
+
+1. **EXL3 3.17bpw fits the budget where SHI4 does not** (13.7 GiB arenas vs 19.56 GiB → crash on 32 GB UMA boxes).
+2. Best decode setup found here: `ENGINE_NO_WMMA=1` + `ENGINE_DENSE_SQ=4` + `--spec-k 3` (+50 % vs no DENSE_SQ).
+3. Engram/PLE quality needs the unsloth **GGUF** engram (Q8_0 21.76 GB; IQ4_NL 11.5 GB variant exists); the branch's `ngram_embedding.safetensors` is rejected as `--engram` ("not GGUF"). We ran without PLE.
+4. Engine CLI (`--ids … --gen N`) gives identical numbers to serve.py — prefer it for benchmarking (no server layer, faster iteration).
+5. Python deps without pip/apt on the box: extract PyPI wheels into a prefix + `PYTHONPATH` works (numpy needs `libblas` — `apt install python3-numpy` covers it).
+
+**Status: llama.cpp CPU stays the production champion** (decode 10.4 / prefill 62, with engram quality).
+shifter is filed as a *prefill specialist* for long-document/image workloads — pending the decode mystery.
+
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
 Old-build CPU-only rows: gpt-oss 20B UD-Q4_K_XL 31.53 pp / 16.02 tg; qwen4 Q4_K_S 29.21 / 9.45;
