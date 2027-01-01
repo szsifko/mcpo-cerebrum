@@ -173,6 +173,49 @@ and pausing the voice instance (:8051) to relieve RAM pressure.
 Remaining validation before any production switch (llama.cpp → shifter on :8050): tool-call probes,
 long sessions, multi-day stability. Then it is an ExecStart swap in the unit file.
 
+## Tool-result round-trip crash — ROOT CAUSE & FIX (2027-01-01 ~19:00 UTC)
+
+The validation battery hit a deterministic worker crash on tool-result round-trips
+(assistant.tool_calls + tool-role message in history): `vkQueueSubmit failed:
+VkResult -4` / "radv: Not enough memory for command submission", worker retired,
+the affected request 500s, auto-recovery ~63 s. Reproduced 6/6 — independent of
+capacity (16384/8192), tool grammar (--no-tool-grammar on/off), and disk cache
+(fresh dir / disabled). Single-turn tool-call GENERATION (P1–P4) always passed.
+
+**Isolation:** the standalone engine (build/engine, JSON-stdio protocol) with the
+same prompt AND mmproj → passes. serve.py without mmproj → passes. serve.py with
+mmproj → crashes. Engine-op instrumentation (SHIFTER_DEBUG_OPS) showed the
+differentiator: serve.py's prefix-cache checkpoint loop fires up to FIVE state
+snapshots (~63 MiB each, kv=False) per request on multi-turn conversations
+(active_sys / active_preuser / active_query / active_split + prompt-save).
+Standalone repro: 5 state snapshots fit, the 6th crashes radv.
+
+**Root cause:** with --mmproj loaded the GPU-budget headroom is ~0.3 GiB
+(resident 17.00 of ~17.3 GiB). Tool-role/multi-turn prompts generate ALL
+checkpoint splits → the 5th/6th snapshot allocation exceeds the headroom →
+vkQueueSubmit fails → worker crash. Single-turn requests have fewer splits →
+survive. NOT a tool-role bug per se. (A second, real bug was found on the way:
+chat_template.jinja's render_tool_calls expected dict arguments while the
+OpenAI spec sends a JSON string → ValueError; fixed via a fromjson filter in
+generation.py + a string-arguments branch in the model-dir template. Necessary
+but NOT sufficient — the snapshot budget was the crash.)
+
+**Fix:** fork `szsifko/shifter-780m` branch `fix/vision-snapshot-oom`, commit
+`7173ec0`: skip checkpoint snapshots (pin + 4 active_* + ephemeral save) when
+vision is loaded; PROMPT_SAVE (single 63 MiB state snapshot) and the live
+"live@" cache remain. Result with mmproj loaded: **P1–P5 tool suite 5/5**
+(P5 previously crashed on every attempt), follow-up turn within a tool
+conversation OK, zero worker retirements. Trade-off: vision-loaded servers lose
+the cross-conversation checkpoint layers (prefix cache weaker; within-conversation
+live cache unaffected).
+
+**Phase A validation status after fix:** tool-call generation ✓, tool-result
+round-trip ✓ (with fix), long session (10 turns): prefix-cache hits 8/10, fact
+recall ✓, instruction-following sloppy on one turn, 3/10 turns empty content
+(likely thinking-channel artifact — serve.py default renders thinking; re-test
+pending with the fix). Vision ✓ (see section above). Remaining before prod
+switch: long-session re-test with fix, multi-day stability, then ExecStart swap.
+
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
 Old-build CPU-only rows: gpt-oss 20B UD-Q4_K_XL 31.53 pp / 16.02 tg; qwen4 Q4_K_S 29.21 / 9.45;
