@@ -1,7 +1,7 @@
 # Benchmark Results – llama.cpp on AMD APU (Radeon 680M / gfx1033, RADV)
 
 Host: Mini-PC (8C/16T Zen3+ APU, 32 GB LPDDR5 shared UMA, NVMe). Measured with `llama-bench`:
-`-p 128 -n 128 -b 128 -ub 64 --load-mode mmap`, single probes `-r 1` unless noted.
+`-p 128 -n 128 --load-mode mmap`, single probes `-r 1` unless noted.
 Comparisons only between runs made with the same binary and equal `-r`. Reproduce with `./run_bench.sh`.
 
 ## Current ranking — new master build (`6ea86e8`), CPU-only backend, one binary for all models
@@ -10,11 +10,11 @@ Comparisons only between runs made with the same binary and equal `-r`. Reproduc
 |---|---:|---:|---:|---|
 | **gpt-oss-20B UD-Q4_K_XL** | 11.0 GiB | **66.40** | **15.72** | decode champion overall; NO vision support here |
 | gemma-4-26B-A4B UD-Q4_K_XL | 15.8 GiB | 66.79 | 10.52 | works end-to-end (see Vulkan note); vision OK via mtmd + `--jinja` |
-| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ | 28.8 GiB* | **48–59** (-r1/-r3) | **10.32 ±0.02** | NEW speed leader among vision-capable models; beats Q4_K_S on both axes; vision verified |
+| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ | 28.8 GiB* | **66.82** (-b 256/-ub 128) | **10.76–10.88** | NEW speed leader among vision-capable models; beats Q4_K_S on both axes; vision verified |
 | qwen4-35B-A3B UD-Q4_K_S | 31.8 GiB | 21.15 | 9.60 | superseded by Q3_K_XL for speed |
 | Arete-27B Q4_K_S (dense) | 15.0 GiB | 14.70 | **2.30** | rejected for speed (dense re-reads ~15 GiB/token); deleted from disk |
 
-\* Q3_K_XL row: pp128 measured 48.06 (-r 1) and 58.89 ±0.72 (-r 3, steady state); file = part1 18.0 GiB + shared engram shard 10.7 GiB.
+\* Q3_K_XL row: file = part1 18.0 GiB + shared engram shard 10.7 GiB (identical across ALL quants of this family — verified by LFS OID). Batch tuning matters: default `-b 128 -ub 64` gave pp 48.06 (-r 1) / 58.89 ±0.72 (-r 3); `-b 256 -ub 128` gives pp 66.82, `-b 512 -ub 256` no further gain (66.87). Decode improves slightly with bigger batches too (10.35 → 10.76/10.88). Recommended service config: `-ngl 0 -t 8 -b 256 -ub 128 --load-mode mmap`. Quality check vs Q4_K_S started (CSV-aggregation probe) but is INCONCLUSIVE via raw llama-cli dumps (reasoning-model leaks) — judge in a proper chat setup before promoting.
 
 ### Vision tests (llama-mtmd-cli, CPU mmproj, night of 2027-01-01, times UTC)
 
@@ -68,6 +68,8 @@ binaries as one comparison table.
 5. **Smaller K-quant can be FASTER on both axes when RAM-bound:** Q3_K_XL beats Q4_K_S of the
    same model on pp AND tg under a 26 GB RAM ceiling (less weight traffic per pass) — quality
    tradeoff still unjudged; verify on real tasks before promoting to permanent service.
-6. **Threads = physical cores only** (SMT hurts); **multimodal needs `--jinja`** in mtmd-cli.
-7. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only
+6. **Batch size pays off:** moving from `-b 128 -ub 64` to `-b 256 -ub 128` lifted qwen4-Q3 pp
+   from ~48–59 to ~67 and decode from 10.35 to ~10.8; beyond that (512/256) nothing changes.
+7. **Threads = physical cores only** (SMT hurts); **multimodal needs `--jinja`** in mtmd-cli.
+8. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only
    in its trailing `[ Prompt: … | Generation: … ]` line.
