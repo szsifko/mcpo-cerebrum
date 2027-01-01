@@ -4,13 +4,18 @@ Host: Mini-PC (8C/16T Zen3+ APU, 32 GB LPDDR5 shared UMA, NVMe). Measured with `
 `-p 128 -n 128 --load-mode mmap`, single probes `-r 1` unless noted.
 Comparisons only between runs made with the same binary and equal `-r`. Reproduce with `./run_bench.sh`.
 
+> Port note (01.01.): production endpoints moved from :8011/:8012 to **:8050 (expert) / :8051 (voice)**
+> to avoid naming collisions with the mcpo-stack ports on `.105`. Mentions of the old numbers below
+> are historical log entries.
+
 ## Current ranking — new master build (`6ea86e8`), CPU-only backend, one binary for all models
 
 | Model / Quant | File size | pp128 | tg128 | Note |
 |---|---:|---:|---:|---|
 | **gpt-oss-20B UD-Q4_K_XL** | 11.0 GiB | **66.40** | **15.72** | decode champion overall; NO vision support here *(file deleted from disk 01.01. for space; re-downloadable)* |
-| gemma-4-26B-A4B UD-Q4_K_XL | 15.8 GiB | 66.79 | 10.52 | works end-to-end (see Vulkan note); vision OK via mtmd + `--jinja` |
-| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ LIVE on :8011 | 28.8 GiB | **66.29** | **10.82** | production expert instance (llama-server, KV q8_0, VISION enabled); beats Q4_K_S on both axes |
+| gemma-4-26B-A4B UD-Q4_K_XL | 15.8 GiB | 66.79 | 10.52 | works end-to-end (see Vulkan note); vision OK via mtmd + `--jinja` *(full model deleted 01.01., mmproj kept)* |
+| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ LIVE on :8050 | 28.8 GiB | **66.29** | **10.82** | production expert instance (llama-server, KV q8_0, VISION enabled); beats Q4_K_S on both axes |
+| qwen4-35B-A3B UD-Q4_K_XL | 34.1 GiB | 50.13* | 8.93* | tested 01.01. vs Q3 in production flags (*pp512 basis*): ~15 % slower on both axes → NOT promoted; deleted again |
 | qwen4-35B-A3B UD-Q4_K_S | 31.8 GiB | 21.15 | 9.60 | superseded by Q3_K_XL for speed *(deleted 01.01.)* |
 | Arete-27B Q4_K_S (dense) | 15.0 GiB | 14.70 | **2.30** | rejected for speed (dense re-reads ~15 GiB/token); deleted from disk |
 
@@ -20,17 +25,17 @@ Two systemd-pinned instances run side by side (thread pinning verified via /proc
 
 | Instance | Port | Model | Threads / CPU range | Role |
 |---|---|---|---|---|
-| cerebrum-gemma.service | 8012 | gemma-4-E4B UD-Q4_K_XL (4.8 GiB) | t6 / 0–5 strict | voice & everyday |
-| cerebrum-qwen.service | 8011 | qwen4 Q3_K_XL + mmproj-F16 | t8 / 6–15 strict | expert (+ vision) |
+| cerebrum-gemma.service | 8051 | gemma-4-E4B UD-Q4_K_XL (4.8 GiB) | t6 / 0–5 strict | voice & everyday |
+| cerebrum-qwen.service | 8050 | qwen4 Q3_K_XL + mmproj-F16 | t8 / 6–15 strict | expert (+ vision) |
 
 Measured service behavior:
 
-- Voice commands on :8012 (thinking disabled via `chat_template_kwargs`): cold prompt-eval ~0.4–0.5 s
+- Voice commands on :8051 (thinking disabled via `chat_template_kwargs`): cold prompt-eval ~0.4–0.5 s
   for short commands, **0.45 s total when the prompt cache hits**, decode 9.8–11.2 t/s even while
   the other instance runs at full load (pinning holds: cross-load cost ≈ −8 % worst case).
-- Workspace-scale prompts (~6k tokens): :8012 prefills at 134 t/s (46 s); **:8011 only ~48 t/s
+- Workspace-scale prompts (~6k tokens): :8051 prefills at 134 t/s (46 s); **:8050 only ~48 t/s
   (124 s cold)** → keep cold prompts under ~4k on the expert and lean on prefix caching.
-- **Vision end-to-end on :8011 PASSES**: dog collage as data-URL → correct count ("9"), journal shows
+- **Vision end-to-end on :8050 PASSES**: dog collage as data-URL → correct count ("9"), journal shows
   `loaded multimodal model`. Latency honest-duty: a NEW image costs ~30–40 s on CPU (image encoding +
   patch prefill at ~22 t/s); the SAME image again = **0.45 s** (cache hit). Free lever: downscale
   images client-side before sending.
@@ -38,12 +43,18 @@ Measured service behavior:
   with ~25 GiB anonymous allocations (no lazy mmap benefit) → OOM-killed repeatedly beside the voice
   instance, even with minimal context/batch flags. CPU-only stays final everywhere on this box.
 
+### Speculative decoding verdicts (all negative on this hardware)
+
+- Unsloth MTP head as separate draft (`--spec-type draft-mtp --spec-draft-model mtp-…Q4_K.gguf`):
+  acceptance only 28–31 %, decode 7.8–8.1 t/s vs ~10 without spec → overhead exceeds gain. Not used.
+- `ngram-mod` variants: no gain on test prompts. In-built MTP heads in main GGUFs: not recognized.
+
 ### Optimization sweep for the live config (clean runs after stopping the server, 01:46–01:54 UTC)
 
 | Variant (-t/-b/-ub/KV) | pp128 | tg128 | Verdict |
 |---|---:|---:|---|
 | t8 / b256 / ub128 / f16 | 64.12 | 10.66 | reference |
-| **t8 / b256 / ub128 / q8_0 KV** ✅ | **66.29** | **10.82** | WINNER → deployed on :8011 |
+| **t8 / b256 / ub128 / q8_0 KV** ✅ | **66.29** | **10.82** | WINNER → deployed on :8050 |
 | t4 / b256 / ub128 / q8_0 | 41.11 | 10.26 | fewer threads hurt pp badly |
 | t12 / b256 / ub128 / q8_0 | 55.75 | 10.29 | SMT contention again |
 | (earlier) t16 | ~12.7 | ~5.6 | catastrophic, do not use |
@@ -53,14 +64,9 @@ Methodology note: an earlier sweep ran WHILE the model-resident server was alive
 garbage numbers (RAM pressure) — those rows were discarded; always stop resident instances before
 benchmarking. KV-cache quantization to q8_0 is slightly FASTER than f16 here and saves RAM.
 
-### GPU-side n-cpu-moe sweep on Q3 (real RADV device, old Vulkan build, 01:52–01:54 UTC)
+### GPU-side n-cpu-moe sweeps (real RADV device, old Vulkan build)
 
-| `--n-cpu-moe` | pp128 | tg128 |
-|---:|---:|---:|
-| 40 | 10.44 | 6.78 |
-| 46 | 11.54 | 6.76 |
-| 55 | 11.32 | 6.74 |
-
+Q3_K_XL @ N=40/46/55 → pp128 8.70–11.54 / tg128 ~5.0–6.8; Q4_K_XL @ N=46 → 7.51 / 5.04.
 → Even with a working GPU path (RADV REMBRANDT detected, int-dot available), every offload variant
 loses badly against CPU-only (66/10.8). **CPU-only is final for cerebrum.** GTT copy costs dominate
 on this UMA iGPU regardless of quant family.
@@ -72,8 +78,6 @@ on this UMA iGPU regardless of quant family.
 
 ### Other findings (qwen4 K_S/Q3, 00:19–01:10 UTC)
 
-- `--spec-type draft-mtp`: no effect — the Unsloth GGUF does not expose an MTP head llama.cpp recognizes here.
-- `--spec-type ngram-mod` on a repetitive list prompt: no gain.
 - Live chat cross-checks confirm bench numbers in real use.
 
 ### Important: the Vulkan backend bug (why two builds exist here)
@@ -99,7 +103,7 @@ never mix binaries in one table; never benchmark while a resident server holds t
 2. **K-quants beat IQ-quants on CPU:** Q4_K_S doubled PP vs IQ4_XS at unchanged decode. The RDNA2/DP4A theory did NOT pay off on the GPU path.
 3. **CPU-only wins on small-UMA boxes**; newer master builds tripled prefill throughput (31→66 t/s across builds).
 4. **Dense ≠ MoE on bandwidth-bound hardware:** dense 27B decodes ~7× slower than A3B-class MoE.
-5. **Smaller K-quant can be FASTER on both axes when RAM-bound** (Q3_K_XL > Q4_K_S under a 26 GB ceiling).
+5. **Smaller K-quant can be FASTER on both axes when RAM-bound** (Q3_K_XL > Q4_K_S/Q4_K_XL under a 26 GB ceiling).
 6. **Batch sizing pays off:** `-b 256 -ub 128` optimal; beyond that no gain; `ub 64` with `b 256` destroys throughput.
 7. **Threads = physical cores only** (SMT hurts); **KV q8_0 ≥ f16 in speed AND RAM**; **multimodal needs `--jinja`** (mtmd) resp. `--mmproj` (server).
 8. **Vulkan builds don't fit big MoE models next to anything else:** resident anonymous allocations (~25 GiB for Q3_K_XL) OOM-kill the loader on a 32 GB UMA box — keep services on no-Vulkan builds, test GPU paths only on smaller models.
