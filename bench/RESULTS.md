@@ -102,11 +102,33 @@ llama.cpp recovers and even improves slightly (**68.29 pp / 11.02 tg**, new CPU 
 GPU `high` for shifter sessions, GPU `auto` for the llama.cpp expert; switching is a two-second sysfs
 write, not a reboot.
 
+### Quality duel vs. llama.cpp Q3_K_XL (01.01. ~14:15–14:45 UTC; thinking disabled, temp 0.2, identical prompts)
+
+Same three prompts served on :8050 (llama.cpp Q3_K_XL GGUF incl. PLE engram shard) and :8060
+(shifter EXL3 3.17bpw, **no engram** — none available to it):
+
+| Prompt | llama.cpp Q3_K_XL | shifter EXL3 (compat tokenizer) |
+|---|---|---|
+| P1 merge_intervals (code + German comments) | ✓ correct algorithm, fluent explanation | ✗ degenerate garble |
+| P2 MoE explanation (prose, 2 sentences) | ✓ fluent | ✓ good |
+| P3 CSV group-by aggregation task | ✓ structured, correct (DictReader approach) | ✗ complete gibberish |
+
+Isolation runs on the shifter side (P1): `--spec-k 0` (MTP off) → still garbage; without
+`ENGINE_DENSE_SQ=4` → still garbage; each run degenerates into a *different* kind of garbage while
+prose stays intact. Root cause therefore points at the **tokenizer/chat-template layer**, not the
+engine math: the turboderp EXL3 branch ships **no HF-style `tokenizer.json`** (its native protocol is
+tiktoken-based `encoding_qwen4.py`, whose own README warns rendered-string token IDs differ), and
+shifter's `sqref` only reads tokenizers embedded in SHI4-format GGUFs (`resources.text.tokenizer.json`).
+We substituted `Qwen/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json` — documented as approximate;
+it survives prose but breaks structured/code output. Finding queued for upstream (issue #109 thread).
+
+**Duel verdict: llama.cpp Q3_K_XL wins decisively** and remains the production expert. shifter stays
+a *prefill specialist* (445 tok/s with GPU `high`) and becomes an expert candidate only once a proper
+EXL3 serving/tokenizer path exists.
+
 **Status:** llama.cpp Q3_K_XL stays the production expert (decode 11.0, PLE engram quality, proven
-vision). shifter is the *prefill specialist* (445 tok/s) and — with GPU `high` — also the decode
-leader (17.9); a quality comparison (EXL3 3.17 w/o PLE vs Q3_K_XL with PLE) and shifter-vision test
-are the pending next steps. Residual decode gap vs the PR #29 reference (17.9 vs 31) referred
-upstream: busterwood/shifter-780m#109 (suspect: Mesa 26.2.4 vs 26.0.8).
+vision, duel-won). Residual decode gap vs the PR #29 reference (17.9 vs 31) referred
+upstream: busterwood/shifter-780m#109 (suspect: Mesa 26.2.4 vs 26.0.8). shifter-vision test pending.
 
 Config lessons for 680M owners (from this session):
 
@@ -116,6 +138,7 @@ Config lessons for 680M owners (from this session):
 4. Engine CLI (`--ids … --gen N`) gives identical numbers to serve.py — prefer it for benchmarking.
 5. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
 6. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
+7. **Serving-path quality matters as much as engine speed:** a wrong/incompatible tokenizer silently degrades structured output (code) while prose looks fine — always run a code-quality probe, not just a chat smoke test.
 
 ## Historical measurements (old build `f48be4f` — do NOT compare across builds)
 
