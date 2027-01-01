@@ -148,7 +148,7 @@ Config lessons for 680M owners (from this session):
 6. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
 7. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
 
-Upstream feedback: posted on busterwood/shifter-780m#109 (01.01., full setup + post-fix numbers + fix recipe). The suggested actionable startup warning is implemented on our own fork szsifko/shifter-780m branch fix/engram-warning (commit 5409ae0, compiles clean); no upstream PR for now — local-fork-only decision.
+Upstream feedback: posted on busterwood/shifter-780m#109 (01.01., full setup + post-fix numbers + fix recipe). The suggested actionable startup warning is implemented on our own fork szsifko/cerebrum-shifter-680m branch fix/engram-warning (commit 5409ae0, compiles clean); no upstream PR for now — local-fork-only decision.
 
 ## shifter-780m VISION test — PASS (2027-01-01 ~16:05 UTC)
 
@@ -200,7 +200,7 @@ OpenAI spec sends a JSON string → ValueError; fixed via a fromjson filter in
 generation.py + a string-arguments branch in the model-dir template. Necessary
 but NOT sufficient — the snapshot budget was the crash.)
 
-**Fix:** fork `szsifko/shifter-780m` branch `fix/vision-snapshot-oom`, commit
+**Fix:** fork `szsifko/cerebrum-shifter-680m` branch `fix/vision-snapshot-oom`, commit
 `7173ec0`: skip checkpoint snapshots (pin + 4 active_* + ephemeral save) when
 vision is loaded; PROMPT_SAVE (single 63 MiB state snapshot) and the live
 "live@" cache remain. Result with mmproj loaded: **P1–P5 tool suite 5/5**
