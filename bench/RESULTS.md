@@ -10,11 +10,35 @@ Comparisons only between runs made with the same binary and equal `-r`. Reproduc
 |---|---:|---:|---:|---|
 | **gpt-oss-20B UD-Q4_K_XL** | 11.0 GiB | **66.40** | **15.72** | decode champion overall; NO vision support here *(file deleted from disk 01.01. for space; re-downloadable)* |
 | gemma-4-26B-A4B UD-Q4_K_XL | 15.8 GiB | 66.79 | 10.52 | works end-to-end (see Vulkan note); vision OK via mtmd + `--jinja` |
-| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ LIVE on :8011 | 28.8 GiB | **66.29** | **10.82** | production expert instance (llama-server, KV q8_0); beats Q4_K_S on both axes; vision verified |
-| qwen4-35B-A3B UD-Q4_K_S | 31.8 GiB | 21.15 | 9.60 | superseded by Q3_K_XL for speed *(dir deletion pending owner action)* |
+| **qwen4-35B-A3B UD-Q3_K_XL** ⭐ LIVE on :8011 | 28.8 GiB | **66.29** | **10.82** | production expert instance (llama-server, KV q8_0, VISION enabled); beats Q4_K_S on both axes |
+| qwen4-35B-A3B UD-Q4_K_S | 31.8 GiB | 21.15 | 9.60 | superseded by Q3_K_XL for speed *(deleted 01.01.)* |
 | Arete-27B Q4_K_S (dense) | 15.0 GiB | 14.70 | **2.30** | rejected for speed (dense re-reads ~15 GiB/token); deleted from disk |
 
-### Optimization sweep for the live config (clean runs after stopping the server, 01:46–01:54 UTC 01.01.)
+## Production deployment & live latency (night of 2027-01-01, UTC)
+
+Two systemd-pinned instances run side by side (thread pinning verified via /proc task status):
+
+| Instance | Port | Model | Threads / CPU range | Role |
+|---|---|---|---|---|
+| cerebrum-gemma.service | 8012 | gemma-4-E4B UD-Q4_K_XL (4.8 GiB) | t6 / 0–5 strict | voice & everyday |
+| cerebrum-qwen.service | 8011 | qwen4 Q3_K_XL + mmproj-F16 | t8 / 6–15 strict | expert (+ vision) |
+
+Measured service behavior:
+
+- Voice commands on :8012 (thinking disabled via `chat_template_kwargs`): cold prompt-eval ~0.4–0.5 s
+  for short commands, **0.45 s total when the prompt cache hits**, decode 9.8–11.2 t/s even while
+  the other instance runs at full load (pinning holds: cross-load cost ≈ −8 % worst case).
+- Workspace-scale prompts (~6k tokens): :8012 prefills at 134 t/s (46 s); **:8011 only ~48 t/s
+  (124 s cold)** → keep cold prompts under ~4k on the expert and lean on prefix caching.
+- **Vision end-to-end on :8011 PASSES**: dog collage as data-URL → correct count ("9"), journal shows
+  `loaded multimodal model`. Latency honest-duty: a NEW image costs ~30–40 s on CPU (image encoding +
+  patch prefill at ~22 t/s); the SAME image again = **0.45 s** (cache hit). Free lever: downscale
+  images client-side before sending.
+- GPU-accelerated vision was tested and REJECTED physically: the Vulkan-enabled build loads Q3_K_XL
+  with ~25 GiB anonymous allocations (no lazy mmap benefit) → OOM-killed repeatedly beside the voice
+  instance, even with minimal context/batch flags. CPU-only stays final everywhere on this box.
+
+### Optimization sweep for the live config (clean runs after stopping the server, 01:46–01:54 UTC)
 
 | Variant (-t/-b/-ub/KV) | pp128 | tg128 | Verdict |
 |---|---:|---:|---|
@@ -43,7 +67,7 @@ on this UMA iGPU regardless of quant family.
 
 ### Vision tests (llama-mtmd-cli, CPU mmproj, night of 2027-01-01, times UTC)
 
-- **qwen4-35B-A3B + mmproj-F16** (0.84 GiB): PASS — 3x3 dog collage counted correctly (9), breeds named per cell; image encoding ~7.6 s per image on CPU (~8–10 s to first tokens in a warm service). Requires `--jinja`.
+- **qwen4-35B-A3B + mmproj-F16** (0.84 GiB): PASS — 3x3 dog collage counted correctly (9), breeds named per cell; image encoding ~7.6 s per image on CPU. Requires `--jinja` in mtmd usage; llama-server needs `--mmproj` + OpenAI-style `image_url` content parts.
 - **gemma-4-26B-A4B + mmproj-F16**: PASS after the same `--jinja` fix ("9 Hunde" correct).
 
 ### Other findings (qwen4 K_S/Q3, 00:19–01:10 UTC)
@@ -77,5 +101,6 @@ never mix binaries in one table; never benchmark while a resident server holds t
 4. **Dense ≠ MoE on bandwidth-bound hardware:** dense 27B decodes ~7× slower than A3B-class MoE.
 5. **Smaller K-quant can be FASTER on both axes when RAM-bound** (Q3_K_XL > Q4_K_S under a 26 GB ceiling).
 6. **Batch sizing pays off:** `-b 256 -ub 128` optimal; beyond that no gain; `ub 64` with `b 256` destroys throughput.
-7. **Threads = physical cores only** (SMT hurts); **KV q8_0 ≥ f16 in speed AND RAM**; **multimodal needs `--jinja`**.
-8. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only in its trailing line.
+7. **Threads = physical cores only** (SMT hurts); **KV q8_0 ≥ f16 in speed AND RAM**; **multimodal needs `--jinja`** (mtmd) resp. `--mmproj` (server).
+8. **Vulkan builds don't fit big MoE models next to anything else:** resident anonymous allocations (~25 GiB for Q3_K_XL) OOM-kill the loader on a 32 GB UMA box — keep services on no-Vulkan builds, test GPU paths only on smaller models.
+9. Build quirks: llama-bench accepts neither `-c` nor `--no-host`; llama-cli prints timings only in its trailing line; llama-server has no `--keepalive` flag in current master (rely on residency + systemd restart policy).
