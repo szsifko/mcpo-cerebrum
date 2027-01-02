@@ -1,12 +1,16 @@
-"""SSH exec bridge to the cerebrum compute node.
+"""SSH exec bridge to a dedicated compute node.
 
 Exposes two tools as an OpenAPI 3.0.3 server (the format Open WebUI parses):
-  - POST /exec       run a shell command on cerebrum, return stdout/stderr/exit_code
-  - POST /read_tail  read the last N lines of a file under the mcp-brain home
+  - POST /exec       run a shell command on the compute node, return stdout/stderr/exit_code
+  - POST /read_tail  read the last N lines of a file under the service user's home
 
 Auth: same pattern as internet-fetch / chromium-viewer (API key middleware,
 Bearer or X-API-Key). Every exec call is logged with timestamp, command and
 exit code (stdout -> docker logs).
+
+Connection coordinates come from the environment only (host address, port, SSH
+user, private key path) - no defaults with real values are baked in, so a
+misconfigured deployment fails loudly instead of connecting somewhere else.
 """
 import os
 import posixpath
@@ -18,29 +22,31 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 API_KEY = os.environ.get("API_KEY", "")
-HOST = os.environ.get("CEREBRUM_HOST", "192.168.50.150")
+HOST = os.environ.get("CEREBRUM_HOST", "")
 PORT = int(os.environ.get("CEREBRUM_PORT", "22"))
-USER = os.environ.get("CEREBRUM_USER", "mcp-brain")
-KEY_PATH = os.environ.get("SSH_KEY_PATH", "/opt/mcpo/cerebrum/id_ed25519")
+USER = os.environ.get("CEREBRUM_USER", "")
+KEY_PATH = os.environ.get("SSH_KEY_PATH", "")
 
-HOME = f"/home/{USER}"
+HOME = f"/home/{USER}" if USER else ""
 MAX_OUTPUT = 20000          # truncate results so a tool call cannot blow up the context
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 600
 MAX_LINES = 500
 
+REQUIRED_ENV = ("CEREBRUM_HOST", "CEREBRUM_USER", "SSH_KEY_PATH")
+
 SPEC = {
     "openapi": "3.0.3",
     "info": {
-        "title": "cerebrum",
-        "description": "Run commands and read logs on the cerebrum compute node (SSH).",
+        "title": "compute-node",
+        "description": "Run commands and read logs on the compute node (SSH).",
         "version": "1.0",
     },
     "paths": {
         "/exec": {
             "post": {
                 "operationId": "exec",
-                "summary": "Run a shell command on cerebrum",
+                "summary": "Run a shell command on the compute node",
                 "requestBody": {
                     "required": True,
                     "content": {
@@ -56,13 +62,13 @@ SPEC = {
                         }
                     },
                 },
-                "responses": {"200": {"description": "stdout/stderr/exit_code", "content": {"application/json": {"schema": {"type": "object"}}}}},
+                "responses": {"200": {"description": "stdout/stderr/exit_code", "content": {"application/json": {"schema": {"type": "object"}}}}}},
             }
         },
         "/read_tail": {
             "post": {
                 "operationId": "read_tail",
-                "summary": "Read the last lines of a log file (restricted to the mcp-brain home)",
+                "summary": "Read the last lines of a log file (restricted to the service user's home)",
                 "requestBody": {
                     "required": True,
                     "content": {
@@ -78,7 +84,7 @@ SPEC = {
                         }
                     },
                 },
-                "responses": {"200": {"description": "File tail", "content": {"application/json": {"schema": {"type": "object"}}}}},
+                "responses": {"200": {"description": "File tail", "content": {"application/json": {"schema": {"type": "object"}}}}}},
             }
         },
     },
@@ -94,6 +100,12 @@ def _presented_token(request: Request) -> str:
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return ""
+
+
+def _missing_env() -> list[str]:
+    """Return the names of required connection settings that are not configured."""
+    values = {"CEREBRUM_HOST": HOST, "CEREBRUM_USER": USER, "SSH_KEY_PATH": KEY_PATH}
+    return [name for name in REQUIRED_ENV if not values[name]]
 
 
 app = FastAPI(openapi_url=None)
@@ -129,7 +141,7 @@ def _truncate(text: str) -> str:
 
 def _safe_remote_path(path: str) -> str | None:
     """Resolve path against HOME and reject anything outside it."""
-    if not path:
+    if not path or not HOME:
         return None
     full = posixpath.normpath(path if path.startswith("/") else posixpath.join(HOME, path))
     if full != HOME and not full.startswith(HOME + "/"):
@@ -139,6 +151,11 @@ def _safe_remote_path(path: str) -> str | None:
 
 def _run(command: str, timeout_s: int) -> dict:
     """Execute one command over SSH and always log the call."""
+    missing = _missing_env()
+    if missing:
+        message = "misconfigured: missing " + ", ".join(missing)
+        _log(f"exec FAILED cmd={command!r} error={message}")
+        return {"stdout": "", "stderr": message, "exit_code": -1}
     client = None
     try:
         client = _ssh_client()
@@ -163,7 +180,8 @@ async def openapi():
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    ok = not _missing_env()
+    return JSONResponse({"ok": ok, "misconfigured": _missing_env()}, status_code=200 if ok else 503)
 
 
 @app.post("/exec")
@@ -186,7 +204,7 @@ async def read_tail(request: Request):
     path = _safe_remote_path(str(body.get("path", "")))
     if path is None:
         return JSONResponse(
-            {"error": f"Path not allowed. Only files under {HOME} can be read."},
+            {"error": "Path not allowed (or service user home unknown)."},
             status_code=403,
         )
     try:
