@@ -1,19 +1,23 @@
 # mcpo-cerebrum
 
-SSH exec bridge to the **cerebrum** compute node (`192.168.50.150`). Lets the assistant
-run benchmarks and installations on cerebrum autonomously instead of copy-pasting
-commands. Runs as part of `mcpo-stack` on the mcpo host (`.105`), port **8020**.
+SSH exec bridge to a dedicated compute node. Lets an assistant run benchmarks and installations on
+that node autonomously instead of copy-pasting commands. Runs as part of a Docker Compose stack on a
+separate host, port **8020**.
 
-Follows the established helper-service pattern (`mcpo-internet-fetch`,
-`mcpo-chromium-viewer`): plain FastAPI server exposing an OpenAPI **3.0.3** spec
-(what Open WebUI parses), protected by an API key middleware — not a raw MCP endpoint.
+Follows the established helper-service pattern (`mcpo-internet-fetch`, `mcpo-chromium-viewer`): plain
+FastAPI server exposing an OpenAPI **3.0.3** spec (what Open WebUI parses), protected by an API key
+middleware — not a raw MCP endpoint.
+
+> **Placeholders:** addresses, hostnames, usernames and key/config paths are replaced by
+> `<compute-node>`, `<stack-host>`, `<service-user>`, `<key-dir>`, `<owner>`. The real values live in
+> the deployment host's `.env` and in private ops documentation — never in this repository.
 
 ## Tools
 
 | Endpoint | Body | Returns |
 |---|---|---|
 | `POST /exec` | `{"command": "...", "timeout_s": 60}` | `{stdout, stderr, exit_code}` |
-| `POST /read_tail` | `{"path": "...", "lines": 50}` | `{path, lines, content}` — restricted to `/home/mcp-brain` |
+| `POST /read_tail` | `{"path": "...", "lines": 50}` | `{path, lines, content}` — restricted to the service user's home |
 | `GET /health` | – | `{"ok": true}` (no auth) |
 
 Every exec call is logged (UTC timestamp, command, exit code) to stdout → `docker logs mcpo-cerebrum`.
@@ -34,39 +38,45 @@ Contributions welcome: post your own machine/quant/config rows with `-r` values 
 | Var | Default | Meaning |
 |---|---|---|
 | `API_KEY` | – | Bearer/X-API-Key required on all endpoints except `/health` |
-| `CEREBRUM_HOST` | `192.168.50.150` | cerebrum address |
+| `CEREBRUM_HOST` | – (required) | compute node address |
 | `CEREBRUM_PORT` | `22` | SSH port |
-| `CEREBRUM_USER` | `mcp-brain` | Dedicated SSH user on cerebrum |
-| `SSH_KEY_PATH` | `/opt/mcpo/cerebrum/id_ed25519` | Private key (read-only mount, never committed) |
+| `CEREBRUM_USER` | – (required) | dedicated SSH user on the compute node |
+| `SSH_KEY_PATH` | – (required) | private key path inside the container (read-only mount, never committed) |
 
-## cerebrum prerequisites (one-time, manual)
+`CEREBRUM_HOST`, `CEREBRUM_USER` and `SSH_KEY_PATH` deliberately have **no defaults**: a missing
+value fails loudly with a clear error instead of connecting somewhere unexpected.
 
-1. Dedicated user `mcp-brain`, login **only** via ed25519 key (`authorized_keys`).
+## Compute node prerequisites (one-time, manual)
+
+1. Dedicated user `<service-user>`, login **only** via ed25519 key (`authorized_keys`).
 2. No full sudo: sudoers entries for the allowed tools only, e.g.
-   `mcp-brain ALL=(root) NOPASSWD: /path/to/llama-bench, /path/to/llama-cli`.
+   `<service-user> ALL=(root) NOPASSWD: /path/to/llama-bench, /path/to/llama-cli`.
    apt/cmake deliberately excluded — those stay on a manual path.
-3. Read access to the model files for benchmarks, e.g.
-   `setfacl -R -m u:mcp-brain:rX /home/<user>/models`. Note the parent home directory also needs
-   traversal permission for the ACL to take effect: `setfacl -m u:mcp-brain:x /home/<user>`.
-4. cerebrum-side exec logging: sudo already logs to the journal/auth.log; the service
-   additionally logs every call on the connector side.
+3. Read access to the files being benchmarked, e.g.
+   `setfacl -R -m u:<service-user>:rX <models-dir>`. Note that the home directory of the owner also
+   needs traversal permission, otherwise the ACL has no effect:
+   `setfacl -m u:<service-user>:x /home/<owner>`.
+4. Optional: membership in the `render` group for GPU access (`/dev/dri`).
+5. Exec logging: sudo already logs to the journal/auth.log; the service additionally logs every call
+   on the connector side.
 
-Note: SSH runs commands **as `mcp-brain`** — anything needing root must go through the
-sudoers-whitelisted binaries; everything else is confined by normal user permissions.
+Note: SSH runs commands **as `<service-user>`** — anything needing root must go through the
+sudoers-whitelisted binaries; everything else is confined by normal user permissions. `$HOME` in that
+session is the service user's home, not the owner's.
 
-## Deploy (on `.105`, via `mcpo-stack`)
+## Deploy (on the stack host, via the compose stack)
 
 ```bash
-# 1. key material (private key stays on .105, read-only mount)
-sudo mkdir -p /opt/mcpo/cerebrum
-sudo cp id_ed25519 /opt/mcpo/cerebrum/ && sudo chmod 600 /opt/mcpo/cerebrum/id_ed25519
+# 1. key material (private key stays on the stack host, read-only mount)
+sudo mkdir -p <key-dir>
+sudo cp id_ed25519 <key-dir>/ && sudo chmod 600 <key-dir>/id_ed25519
 
-# 2. dedicated API key in /opt/mcpo/.env (never committed)
-echo "MCPO_CEREBRUM_KEY=$(openssl rand -hex 32)" | sudo tee -a /opt/mcpo/.env
+# 2. dedicated API key + node coordinates in the stack .env (never committed)
+echo "MCPO_CEREBRUM_KEY=$(openssl rand -hex 32)" >> .env
+# also set: CEREBRUM_HOST, CEREBRUM_PORT, CEREBRUM_USER, SSH_KEY_PATH
 
 # 3. stack update
-cd /opt/mcpo
-git clone https://github.com/szsifko/mcpo-cerebrum.git /opt/mcpo-cerebrum   # if missing
+git clone https://github.com/szsifko/mcpo-cerebrum.git <clone-dir>   # if missing
 git pull
 docker compose up -d --build mcpo-cerebrum
 ```
@@ -74,11 +84,9 @@ docker compose up -d --build mcpo-cerebrum
 ## Verify
 
 ```bash
-curl -s http://192.168.50.150:8020/health          # from .105 -> expect {"ok":true}
-curl -s -X POST http://192.168.50.150:8020/exec \
+curl -s http://<stack-host>:8020/health          # expect {"ok":true}
+curl -s -X POST http://<stack-host>:8020/exec \
   -H "Authorization: Bearer $MCPO_CEREBRUM_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"command":"hostname; free -h | head -3"}'   # the reachability test from the chat
+  -d '{"command":"hostname; free -h | head -3"}'
 ```
-
-Spec: `ai-workspace` repo, `docs/mcpo-cerebrum.md`.
