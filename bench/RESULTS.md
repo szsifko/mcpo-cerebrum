@@ -5,8 +5,8 @@ Host: Mini-PC (8C/16T Zen3+ APU, 32 GB LPDDR5 shared UMA, NVMe). Measured with `
 Comparisons only between runs made with the same binary and equal `-r`. Reproduce with `./run_bench.sh`.
 
 > Port note (01.01.): production endpoints moved from :8011/:8012 to **:8050 (expert) / :8051 (voice)**
-> to avoid naming collisions with the mcpo-stack ports on `.105`. Mentions of the old numbers below
-> are historical log entries.
+> to avoid naming collisions with the mcpo-stack ports on the stack host. Mentions of the old numbers
+> below are historical log entries.
 
 ## Current ranking — new master build (`6ea86e8`), CPU-only backend, one binary for all models
 
@@ -25,8 +25,8 @@ Two systemd-pinned instances run side by side (thread pinning verified via /proc
 
 | Instance | Port | Model | Threads / CPU range | Role |
 |---|---|---|---|---|
-| cerebrum-gemma.service | 8051 | gemma-4-E4B UD-Q4_K_XL (4.8 GiB) | t6 / 0–5 strict | voice & everyday |
-| cerebrum-qwen.service | 8050 | qwen4 Q3_K_XL + mmproj-F16 | t8 / 6–15 strict | expert (+ vision) |
+| gemma.service | 8051 | gemma-4-E4B UD-Q4_K_XL (4.8 GiB) | t6 / 0–5 strict | voice & everyday |
+| expert.service | 8050 | qwen4 Q3_K_XL + mmproj-F16 | t8 / 6–15 strict | expert (+ vision) |
 
 Measured service behavior:
 
@@ -148,7 +148,7 @@ Config lessons for 680M owners (from this session):
 6. Python deps without pip/apt: extract PyPI wheels into a prefix + `PYTHONPATH` (numpy needs `libblas`).
 7. **Check power management before blaming engines** — and check the *other* direction too: forcing GPU clocks can throttle the CPU on shared-power APUs.
 
-Upstream feedback: posted on busterwood/shifter-780m#109 (01.01., full setup + post-fix numbers + fix recipe). The suggested actionable startup warning is implemented on our own fork szsifko/cerebrum-shifter-680m branch fix/engram-warning (commit 5409ae0, compiles clean); no upstream PR for now — local-fork-only decision.
+Upstream feedback: posted on busterwood/shifter-780m#109 (01.01., full setup + post-fix numbers + fix recipe). The suggested actionable startup warning is implemented on our own fork (branch `fix/engram-warning`, commit 5409ae0, compiles clean); no upstream PR for now — local-fork-only decision.
 
 ## shifter-780m VISION test — PASS (2027-01-01 ~16:05 UTC)
 
@@ -157,8 +157,8 @@ disk cleanup (deleted the unusable `ngram_embedding.safetensors`, 19.4 GiB; free
 and pausing the voice instance (:8051) to relieve RAM pressure.
 
 - Server: `serve.py` + `--mmproj mmproj-qwen4-F16.gguf`, `--capacity 8192`, `--spec-k 0`,
-  `ENGINE_NO_WMMA=1`, `ENGINE_DENSE_SQ=4`, `PYTHONPATH=/home/mcp-brain/pylibs` (deps from an
-  extracted-wheel prefix; serve.py needs no fastapi/uvicorn — stdlib HTTP server).
+  `ENGINE_NO_WMMA=1`, `ENGINE_DENSE_SQ=4`, `PYTHONPATH=<wheel-prefix>` (deps from an extracted-wheel
+  prefix; serve.py needs no fastapi/uvicorn — stdlib HTTP server).
 - Load: **64.8 s total** — `ple: loaded SSD engram … rows=160003584` ✓ and
   `vision: loaded mmproj-qwen4-F16.gguf (27L hidden=1152 …, 888.9 MB VRAM)` ✓ — **no ViT hang**.
   Root cause of the old hang: RAM pressure from three concurrent instances. Shifter resident is
@@ -168,7 +168,7 @@ and pausing the voice instance (:8051) to relieve RAM pressure.
   identical to the proven llama.cpp :8050 result. Timings: prefill 136.75 tok/s (819 tok incl.
   image), decode 15.52 tok/s at `--spec-k 0` (chat traffic with `--spec-k 3` measures 14–19 tok/s).
 - After the test: test server stopped, :8051/:8050 verified healthy again, results appended to
-  `/home/mcp-brain/perf_log_qwen.md`.
+  the raw perf log in the service user's home.
 
 Remaining validation before any production switch (llama.cpp → shifter on :8050): tool-call probes,
 long sessions, multi-day stability. Then it is an ExecStart swap in the unit file.
@@ -200,7 +200,7 @@ OpenAI spec sends a JSON string → ValueError; fixed via a fromjson filter in
 generation.py + a string-arguments branch in the model-dir template. Necessary
 but NOT sufficient — the snapshot budget was the crash.)
 
-**Fix:** fork `szsifko/cerebrum-shifter-680m` branch `fix/vision-snapshot-oom`, commit
+**Fix:** fork branch `fix/vision-snapshot-oom`, commit
 `7173ec0`: skip checkpoint snapshots (pin + 4 active_* + ephemeral save) when
 vision is loaded; PROMPT_SAVE (single 63 MiB state snapshot) and the live
 "live@" cache remain. Result with mmproj loaded: **P1–P5 tool suite 5/5**
@@ -218,10 +218,10 @@ switch: long-session re-test with fix, multi-day stability, then ExecStart swap.
 
 ## PRODUCTION: shifter on :8050 (2027-01-01 ~18:00 UTC)
 
-`cerebrum-shifter.service` now serves the expert role on :8050 (EXL3 3.17bpw +
+The expert role on :8050 now runs the shifter fork (EXL3 3.17bpw +
 IQ4_NL engram + mmproj-F16, capacity 8192, --spec-k 3, --no-thinking, GPU DPM
-auto). The llama.cpp Q3_K_XL unit stays installed-but-disabled for rollback.
-Final fix chain on `szsifko/cerebrum-shifter-680m` master: 5409ae0 -> 7173ec0 ->
+auto). The previous llama.cpp Q3_K_XL unit stays installed-but-disabled for rollback.
+Final fix chain on the fork's master: 5409ae0 -> 7173ec0 ->
 3f01223 -> 483973d -> ece95bf -> 6c49309 -> bfcfc2d -> 497b064.
 
 The vision+tool crash needed THREE layers of root cause (each found by
