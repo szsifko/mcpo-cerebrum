@@ -30,6 +30,10 @@ This repo doubles as the home for llama.cpp tuning results on the node:
 - [`bench/run_bench.sh`](bench/run_bench.sh) — portable benchmark runner (validated defaults for MoE models).
 - [`bench/RESULTS.md`](bench/RESULTS.md) — measured pp/tg numbers per quant/config plus lessons learned
   (MoE offload via `--n-cpu-moe`, K-quants vs IQ-quants on RDNA2 iGPUs).
+- [`bench/RESULTS-2027-01-02.md`](bench/RESULTS-2027-01-02.md) — addendum: GTT raise via kernel
+  parameters (device budgets 17.3 → 22.0 GiB), context window 8192 → 16384 and what it costs in KV,
+  the server's capacity-guard behaviour, a compaction proof, and a controlled prefill/decode bench
+  (355 t/s prefill, 18.6 t/s decode at 4.4K prompt — plus why degenerate prompts ruin decode numbers).
 
 Contributions welcome: post your own machine/quant/config rows with `-r` values noted.
 
